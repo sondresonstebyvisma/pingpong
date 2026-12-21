@@ -15,6 +15,7 @@ const db = createClient({
 });
 // Shared office password. If APP_PASSWORD is not set, the app is open (fine for local use).
 const PASSWORD = process.env.APP_PASSWORD || '';
+if (!PASSWORD) console.warn('WARNING: APP_PASSWORD is not set, so anyone with the link can read and change the ladder.');
 const TOKEN = PASSWORD ? crypto.createHmac('sha256', PASSWORD).update('pingpong-login').digest('hex') : '';
 
 // Run a query and return plain objects like { id: 1, name: 'Alice' }.
@@ -43,6 +44,19 @@ async function initDb() {
   `);
 }
 
+// Slow down password guessing: 10 wrong tries per IP per 15 minutes.
+const failures = new Map();
+const clientIp = req => String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
+function tooManyFailures(ip) {
+  const f = failures.get(ip);
+  return !!f && Date.now() - f.since < 15 * 60e3 && f.n >= 10;
+}
+function noteFailure(ip) {
+  const f = failures.get(ip);
+  if (!f || Date.now() - f.since >= 15 * 60e3) failures.set(ip, { n: 1, since: Date.now() });
+  else f.n++;
+}
+
 function isLoggedIn(req) {
   if (!PASSWORD) return true;
   const m = /(?:^|; )auth=([a-f0-9]+)/.exec(req.headers.cookie || '');
@@ -68,7 +82,7 @@ async function computeStats() {
   const matches = await q('SELECT * FROM matches ORDER BY id');
   const stats = {};
   for (const p of players) {
-    stats[p.id] = { id: p.id, name: p.name, elo: START_ELO, wins: 0, losses: 0, streak: 0, history: [START_ELO] };
+    stats[p.id] = { id: p.id, name: p.name, elo: START_ELO, wins: 0, losses: 0, streak: 0, history: [START_ELO], log: [] };
   }
   const rankOf = () =>
     Object.values(stats).filter(s => s.wins + s.losses > 0)
@@ -86,19 +100,23 @@ async function computeStats() {
     w.streak = w.streak > 0 ? w.streak + 1 : 1;
     l.streak = l.streak < 0 ? l.streak - 1 : -1;
     w.history.push(w.elo); l.history.push(l.elo);
+    const score = `${m.winner_score}–${m.loser_score}`;
+    w.log.push({ vsId: l.id, vs: l.name, score, won: true, delta: m.delta, at: m.played_at });
+    l.log.push({ vsId: w.id, vs: w.name, score: `${m.loser_score}–${m.winner_score}`, won: false, delta: -m.delta, at: m.played_at });
   });
 
   const ranked = rankOf();
   const rankings = ranked.map((id, idx) => {
     const s = stats[id];
     const prev = prevRanks[id];
-    return { rank: idx + 1, ...s, history: undefined,
+    return { rank: idx + 1, ...s, history: undefined, log: undefined,
+      form: s.log.slice(-5).map(e => (e.won ? 'W' : 'L')), lastPlayed: s.log[s.log.length - 1].at,
       games: s.wins + s.losses,
       winPct: Math.round((100 * s.wins) / (s.wins + s.losses)),
       change: prev ? prev - (idx + 1) : 0, isNew: !prev && matches.length > 1 };
   });
   const unranked = Object.values(stats).filter(s => s.wins + s.losses === 0)
-    .map(s => ({ ...s, history: undefined }));
+    .map(s => ({ ...s, history: undefined, log: undefined }));
   return { stats, matches, rankings, unranked };
 }
 
@@ -125,6 +143,8 @@ async function api(req, res, url) {
   }
   try {
     if (route === 'POST /api/login') {
+      const ip = clientIp(req);
+      if (tooManyFailures(ip)) return json(res, 429, { error: 'Too many wrong passwords. Try again in 15 minutes.' });
       const { password } = await readBody(req);
       const given = crypto.createHash('sha256').update(String(password || '')).digest();
       const want = crypto.createHash('sha256').update(PASSWORD).digest();
@@ -133,11 +153,14 @@ async function api(req, res, url) {
         res.setHeader('Set-Cookie', `auth=${TOKEN}; HttpOnly; SameSite=Lax; Path=/; Max-Age=31536000${secure}`);
         return json(res, 200, { ok: true });
       }
+      noteFailure(ip);
       return json(res, 401, { error: 'Wrong password' });
     }
     if (!isLoggedIn(req)) return json(res, 401, { error: 'Login required' });
     if (route === 'GET /api/players') {
-      return json(res, 200, await q('SELECT id, name FROM players ORDER BY name'));
+      return json(res, 200, await q(`SELECT p.id, p.name,
+        (SELECT MAX(m.id) FROM matches m WHERE m.winner_id = p.id OR m.loser_id = p.id) AS last_match
+        FROM players p ORDER BY p.name`));
     }
     if (route === 'POST /api/players') {
       const { name } = await readBody(req);
@@ -165,7 +188,8 @@ async function api(req, res, url) {
       await db.execute({ sql: `INSERT INTO matches (winner_id, loser_id, winner_score, loser_score,
         winner_elo_before, loser_elo_before, delta) VALUES (?,?,?,?,?,?,?)`,
         args: [winner, loser, ws, ls, stats[winner].elo, stats[loser].elo, delta] });
-      return json(res, 201, { delta });
+      return json(res, 201, { delta, winner: stats[winner].name, loser: stats[loser].name,
+        winner_elo: stats[winner].elo + delta, loser_elo: stats[loser].elo - delta });
     }
     if (route === 'GET /api/matches') {
       const rows = await q(`
@@ -199,7 +223,7 @@ async function api(req, res, url) {
         FROM matches m JOIN players p ON p.id = CASE WHEN m.winner_id = ? THEN m.loser_id ELSE m.winner_id END
         WHERE m.winner_id = ? OR m.loser_id = ? GROUP BY p.id ORDER BY (wins + losses) DESC`, [id, id, id, id, id]);
       return json(res, 200, { id: s.id, name: s.name, elo: s.elo, wins: s.wins, losses: s.losses,
-        rank: r ? r.rank : null, history: s.history, opponents: opp });
+        rank: r ? r.rank : null, history: s.history, log: s.log, opponents: opp });
     }
     return json(res, 404, { error: 'Not found' });
   } catch (e) {

@@ -9,14 +9,15 @@
 <body>
   <header>
     <h1>🏓 Ping Pong Ladder</h1>
-    <nav>
-      <button data-tab="rankings" class="active">Rankings</button>
-      <button data-tab="record">Record match</button>
-      <button data-tab="history">History</button>
-      <button data-tab="h2h">Head-to-head</button>
+    <nav aria-label="Main">
+      <a href="#/rankings" data-tab="rankings">Rankings</a>
+      <a href="#/record" data-tab="record">Record match</a>
+      <a href="#/history" data-tab="history">History</a>
+      <a href="#/h2h" data-tab="h2h">Head-to-head</a>
     </nav>
   </header>
   <main>
+    <div id="wake" class="wake" role="status" hidden>Waking up the server&hellip; free hosting sleeps when idle, this can take up to a minute.</div>
     <section id="login" hidden>
       <h2>Sign in</h2>
       <p class="muted">Enter the office password to see the ladder.</p>
@@ -26,20 +27,20 @@
       </form>
       <p id="loginMsg" class="msg err"></p>
     </section>
-    <section id="rankings"></section>
+    <section id="rankings"><p class="muted">Loading&hellip;</p></section>
     <section id="record" hidden>
       <h2>Record a match</h2>
       <form id="matchForm">
         <div class="row">
           <label>Winner <select id="winner" required></select></label>
-          <label>Score <input id="ws" type="number" min="0" value="11" required></label>
+          <label>Score <input id="ws" type="number" inputmode="numeric" min="0" value="11" required></label>
         </div>
         <div class="row">
           <label>Loser <select id="loser" required></select></label>
-          <label>Score <input id="ls" type="number" min="0" value="0" required></label>
+          <label>Score <input id="ls" type="number" inputmode="numeric" min="0" value="0" required></label>
         </div>
-        <button type="submit" class="primary">Save match</button>
-        <p id="matchMsg" class="msg"></p>
+        <button type="submit" id="saveMatch" class="primary">Save match</button>
+        <p id="matchMsg" class="msg" role="status"></p>
       </form>
       <h2>Add a player</h2>
       <form id="playerForm" class="inline">
