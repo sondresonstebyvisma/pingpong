@@ -44,18 +44,36 @@ async function initDb() {
   `);
 }
 
-// Slow down password guessing: 10 wrong tries per IP per 15 minutes.
-const failures = new Map();
-const clientIp = req => String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
-function tooManyFailures(ip) {
-  const f = failures.get(ip);
-  return !!f && Date.now() - f.since < 15 * 60e3 && f.n >= 10;
+// Slow down password guessing: 10 attempts per IP per 15 minutes (successful logins are refunded).
+// Behind a proxy (Render) the real client address is the LAST X-Forwarded-For entry, which the proxy
+// appends; earlier entries are supplied by the client and can be faked.
+const WINDOW = 15 * 60e3, MAX_ATTEMPTS = 10, MAX_TRACKED = 5000;
+const attempts = new Map();
+function clientIp(req) {
+  const fwd = String(req.headers['x-forwarded-for'] || '').split(',').map(x => x.trim()).filter(Boolean);
+  return (fwd.length ? fwd[fwd.length - 1] : req.socket.remoteAddress || 'unknown').slice(0, 64);
 }
-function noteFailure(ip) {
-  const f = failures.get(ip);
-  if (!f || Date.now() - f.since >= 15 * 60e3) failures.set(ip, { n: 1, since: Date.now() });
-  else f.n++;
+// Reserve an attempt synchronously (before any await) so parallel requests are all counted.
+function reserveAttempt(ip) {
+  const now = Date.now();
+  if (attempts.size >= MAX_TRACKED) {
+    for (const [k, v] of attempts) if (now - v.since >= WINDOW) attempts.delete(k);
+    while (attempts.size >= MAX_TRACKED) attempts.delete(attempts.keys().next().value); // oldest first
+  }
+  let f = attempts.get(ip);
+  if (!f || now - f.since >= WINDOW) { f = { n: 0, since: now }; attempts.set(ip, f); }
+  if (f.n >= MAX_ATTEMPTS) return false;
+  f.n++;
+  return true;
 }
+function refundAttempt(ip) {
+  const f = attempts.get(ip);
+  if (f && f.n > 0) f.n--;
+}
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, v] of attempts) if (now - v.since >= WINDOW) attempts.delete(k);
+}, WINDOW).unref();
 
 function isLoggedIn(req) {
   if (!PASSWORD) return true;
@@ -144,16 +162,16 @@ async function api(req, res, url) {
   try {
     if (route === 'POST /api/login') {
       const ip = clientIp(req);
-      if (tooManyFailures(ip)) return json(res, 429, { error: 'Too many wrong passwords. Try again in 15 minutes.' });
+      if (!reserveAttempt(ip)) return json(res, 429, { error: 'Too many login attempts. Try again in 15 minutes.' });
       const { password } = await readBody(req);
       const given = crypto.createHash('sha256').update(String(password || '')).digest();
       const want = crypto.createHash('sha256').update(PASSWORD).digest();
       if (!PASSWORD || crypto.timingSafeEqual(given, want)) {
         const secure = req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : '';
+        refundAttempt(ip);
         res.setHeader('Set-Cookie', `auth=${TOKEN}; HttpOnly; SameSite=Lax; Path=/; Max-Age=31536000${secure}`);
         return json(res, 200, { ok: true });
       }
-      noteFailure(ip);
       return json(res, 401, { error: 'Wrong password' });
     }
     if (!isLoggedIn(req)) return json(res, 401, { error: 'Login required' });
