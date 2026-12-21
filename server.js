@@ -116,6 +116,13 @@ function readBody(req) {
 
 async function api(req, res, url) {
   const route = `${req.method} ${url.pathname}`;
+  // CSRF protection: writes must come from our own pages, as JSON.
+  if (req.method !== 'GET') {
+    const site = req.headers['sec-fetch-site'];
+    if (site && site !== 'same-origin' && site !== 'none') return json(res, 403, { error: 'Cross-site request blocked' });
+    if (!String(req.headers['content-type'] || '').startsWith('application/json'))
+      return json(res, 415, { error: 'Content-Type must be application/json' });
+  }
   try {
     if (route === 'POST /api/login') {
       const { password } = await readBody(req);
