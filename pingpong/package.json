@@ -1,7 +1,0 @@
-{
-  "name": "pingpong",
-  "version": "1.0.0",
-  "description": "Office table tennis ranking with Elo",
-  "scripts": { "start": "node server.js", "test": "node --test" },
-  "engines": { "node": ">=22.13" }
-}
